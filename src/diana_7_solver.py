@@ -607,6 +607,22 @@ class Diana7Solver:
                 intervals.append((float(left), float(right)))
         return intervals
 
+    def get_feasible_q4_intervals(
+        self, target_pose, configuration, *, tolerance=1e-6, max_cells=32768
+    ):
+        """Bound J4 feasibility under all seven limits on the specified branch.
+
+        Only the signs are used. tolerance controls the minimum subdivision
+        size in radians. Uncertain cells are retained when the budget runs out.
+        """
+        from diana_intervals import feasible_intervals
+
+        if not isinstance(configuration, Diana7Configuration):
+            raise TypeError("Expected Diana7Configuration")
+        return feasible_intervals(
+            self, _pose(target_pose), configuration, tolerance, max_cells
+        )
+
     def get_configuration(self, qpos):
         """Extract the J4 parameter and three discrete signs. Ties map to +1."""
         q = _joints(qpos)

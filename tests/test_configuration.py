@@ -72,3 +72,47 @@ def test_configuration_validation():
         Diana7Configuration(1, 0, -1, 0.5)
     with pytest.raises(ValueError):
         Diana7Configuration(-1, 1, 1, np.nan)
+
+
+def test_all_limit_intervals_against_configuration_ik():
+    s = Diana7Solver()
+    t = s.get_fk(Q)
+    ((left, right),) = s.get_q4_intervals(t)
+    for signs in product((-1, 1), repeat=3):
+        c = Diana7Configuration(*signs, Q[3])
+        ranges = s.get_feasible_q4_intervals(t, c)
+        assert any(lo < Q[3] < hi for lo, hi in ranges.feasible)
+        assert sum(hi - lo for lo, hi in ranges.uncertain) < 1e-4
+        for angle in np.linspace(left, right, 65):
+            if any(lo <= angle <= hi for lo, hi in ranges.uncertain):
+                continue
+            ok, _ = s.solve_configuration(t, replace(c, redundancy=angle), Q)
+            assert ok == any(lo <= angle <= hi for lo, hi in ranges.feasible)
+
+
+@pytest.mark.parametrize("index", range(7))
+def test_narrow_joint_window(index):
+    s = Diana7Solver()
+    t = s.get_fk(Q)
+    c = s.get_configuration(Q)
+    lo, hi = s.lower_position_limits.copy(), s.upper_position_limits.copy()
+    lo[index], hi[index] = Q[index] - 1e-5, Q[index] + 1e-5
+    s.set_position_limits(lo, hi)
+    ranges = s.get_feasible_q4_intervals(t, c, tolerance=1e-8)
+    assert any(l <= Q[3] <= r for l, r in ranges.feasible)
+    for l, r in ranges.feasible:
+        for angle in (l, (l + r) / 2, r):
+            ok, x = s.solve_configuration(t, replace(c, redundancy=angle), Q)
+            assert ok and lo[index] <= x[index] <= hi[index]
+
+
+def test_interval_uncertainty():
+    s = Diana7Solver()
+    t = s.get_fk(Q)
+    c = s.get_configuration(Q)
+    assert s.get_feasible_q4_intervals(t, c, max_cells=1).uncertain
+    with pytest.raises(ValueError):
+        s.get_feasible_q4_intervals(t, c, tolerance=0)
+    s.set_position_limits(Q, Q)
+    ranges = s.get_feasible_q4_intervals(t, c)
+    assert ranges.uncertain == ((Q[3], Q[3]),)

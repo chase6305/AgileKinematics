@@ -4,6 +4,10 @@
 
 NumPy kinematics for the seven-axis Agile Diana 7. Analytical FK, closed-form IK at fixed J4, J5 or J7 and hybrid IK use the bundled [Diana 7 URDF](Agile/Diana_7/Diana_7.urdf).
 
+| Fixed TCP · J7 sweep | TCP circle · 55 mm radius |
+|:---:|:---:|
+| ![Fixed TCP · J7 sweep](docs/swivel.gif) | ![TCP circle · 55 mm radius](docs/circle.gif) |
+
 ## Features
 
 - Single and batched forward kinematics, individual link frames, base and tool transforms.
@@ -75,6 +79,19 @@ intervals = solver.get_q4_intervals(target)
 ```
 
 `get_q4_intervals` applies geometry and J4 limits only. `solve_configuration` checks the other six joints. See the [derivation and singular cases (Chinese)](docs/closed_form.md) and run `python examples/closed_form_branches.py` to verify eight solutions for one target.
+
+### J4 intervals under all seven joint limits
+
+![Eight branches at a fixed TCP](docs/limits.gif)
+
+Bars show feasible intervals for each branch. Green marks the active branch and orange shows the current J4. Only the three configuration signs are used when finding intervals.
+
+```python
+ranges = solver.get_feasible_q4_intervals(target, config, tolerance=1e-6)
+print(ranges.feasible, ranges.uncertain)
+```
+
+The solver bounds the variation of each joint over geometric intervals and subdivides ambiguous cells. `feasible` gives numerical inner intervals. `uncertain` retains unresolved boundaries, singularities and cells exceeding the work budget, including possible isolated solutions. `tolerance` limits individual subdivision widths. Merged uncertain ranges can be wider. Pointwise periodic feasibility does not ensure continuous winding, speed compliance or collision avoidance.
 
 ## API and numerical conventions
 

@@ -4,6 +4,10 @@
 
 基于 NumPy 的 Agile Diana 7 七自由度机械臂运动学库，提供解析正运动学、三种闭式逆解和带数值校正的逆运动学。机器人参数来自 [Diana 7 URDF](Agile/Diana_7/Diana_7.urdf)。
 
+| 固定 TCP · 调节 J7 | TCP 圆轨迹 · 半径 55 mm |
+|:---:|:---:|
+| ![固定 TCP · 调节 J7](docs/swivel.gif) | ![TCP 圆轨迹 · 半径 55 mm](docs/circle.gif) |
+
 ## 功能
 
 - 单组和批量正运动学，支持逐连杆位姿、基座和 TCP 变换。
@@ -75,6 +79,19 @@ intervals = solver.get_q4_intervals(target)
 ```
 
 `get_q4_intervals` 只考虑几何可达性与 J4 限位，其他六轴限位由 `solve_configuration` 检查。详见[几何推导与奇异情形](docs/closed_form.md)。运行 `python examples/closed_form_branches.py` 可验证同一目标的八组解。
+
+### 七轴限位下的 J4 可行区间
+
+![固定 TCP 下八个分支的 J4 可行区间](docs/limits.gif)
+
+色条表示各分支通过七轴角度限位检查的区间。绿色对应当前分支，橙线为当前 J4。下例只使用构型的三个符号，搜索整个 J4 几何区间。
+
+```python
+ranges = solver.get_feasible_q4_intervals(target, config, tolerance=1e-6)
+print(ranges.feasible, ranges.uncertain)
+```
+
+算法从几何区间出发，估算每个关节在整段上的角度变化范围，递归细分无法判定的区段。`feasible` 是数值保守估计的可行内区间。`uncertain` 包含触限边界、奇异点和超出计算预算的待确认区段，可能含孤立解。`tolerance` 控制单次细分的停止宽度，合并后的待确认区段可能更宽。结果按周期等价角逐点检查，实际轨迹还需检查绕圈连续性、速度和碰撞。
 
 ## 接口与数值约定
 

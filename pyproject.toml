@@ -17,7 +17,7 @@ agile-viser-lab = "diana_viser:main"
 
 [tool.setuptools]
 packages = ["diana7_assets"]
-py-modules = ["diana_7_solver", "diana_viser"]
+py-modules = ["diana_7_solver", "diana_viser", "diana_intervals"]
 package-dir = {"" = "src", diana7_assets = "Agile/Diana_7"}
 
 [tool.setuptools.package-data]
