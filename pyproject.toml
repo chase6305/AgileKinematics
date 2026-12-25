@@ -24,4 +24,4 @@ package-dir = {"" = "src", diana7_assets = "Agile/Diana_7"}
 diana7_assets = ["*.urdf", "Visual/glb/*.glb", "Collision/obj/*.obj"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "examples"]

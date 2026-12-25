@@ -279,24 +279,30 @@ def test_j6_degenerate_coefficients_and_turns(q6):
     np.testing.assert_allclose(solver.get_fk(x), target, atol=1e-10, rtol=0)
 
 
-def test_j6_two_elbows():
-    """The two solutions animated in docs/j6.gif have the same TCP and J6."""
-    solver = Diana7Solver("soft")
-    target = solver.get_fk([0.3, -0.3, 0.2, 1.8, -0.4, 1.0, -0.2])
-    seeds = np.array(
-        [
-            [1.13, 1.2, 0.26, -1.31, 0.2, -0.8, -1.35],
-            [0.41, 1.5, 2.95, 1.77, -2.77, -0.8, -0.54],
-        ]
-    )
-    for angle in np.linspace(-0.8, -0.4, 17):
-        for j, seed in enumerate(seeds):
-            ok, x = solver.solve_q6(target, angle, seed)
-            assert ok and x[5] == angle
-            assert np.max(abs(x - seed)) < 0.3
-            seeds[j] = x
-        assert seeds[0, 3] < 0 < seeds[1, 3]
-        np.testing.assert_allclose(solver.get_fk(seeds) - target, 0, atol=1e-10)
+@pytest.mark.parametrize("mode", ["default", "safe"])
+def test_j6_two_elbows(mode):
+    """Check every frame in docs/j6.gif against the URDF, including the loop seam."""
+    from fixed_j6 import elbow_motion
+
+    solver = Diana7Solver(mode)
+    target, rows = elbow_motion(solver)
+    assert rows.shape == (96, 2, 7)
+    np.testing.assert_array_equal(rows[:, 0, 5], rows[:, 1, 5])
+    assert np.min(rows[:, 1, 3] - rows[:, 0, 3]) > np.deg2rad(9)
+
+    model = ET.parse(solver.urdf_path)
+    limits = [model.find(f"joint[@name='Joint{i}']/limit") for i in range(1, 8)]
+    lower, upper, speed = [
+        np.array([float(limit.attrib[key]) for limit in limits])
+        for key in ("lower", "upper", "velocity")
+    ]
+    assert np.all(rows >= lower + np.deg2rad(6))
+    assert np.all(rows <= upper - np.deg2rad(6))
+    steps = np.roll(rows, -1, axis=0) - rows
+    assert np.all(abs(steps) / 0.05 <= speed)
+    for row in rows.reshape(-1, 7):
+        actual = reference_fk(solver.urdf_path, row)[-1]
+        np.testing.assert_allclose(actual, target, rtol=0, atol=1e-10)
 
 
 def test_combined_quartics_preserve_candidates(solver):

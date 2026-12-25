@@ -82,7 +82,11 @@ ok, tracked = solver.get_ik(pose, q + 0.001, search_mode="closed_form")
 
 ![Two elbow solutions at fixed J6](docs/j6.gif)
 
-Both arms hold the same TCP pose and use the same J6 angle in each frame. Different seeds select different roots for J4. The example uses `Diana7Solver("soft")` because the default limits exclude the negative J4 solution on the left.
+Both arms keep the flange facing down at the same TCP position (945, 0, 500) mm. J6 sweeps from −113.5° to −108.3° and back. At each frame, the two seeds select distinct J4 roots for the same J6 angle.
+
+Both branches satisfy the **default and safe limits** on all seven joints across all 96 frames. J4 ranges from **6.43° to 8.67°** on the left and **18.53° to 20.81°** on the right. Both plots use the same scale with a 0° baseline.
+
+[Reproduce the motion and check joint margins](examples/fixed_j6.py) with `python examples/fixed_j6.py`.
 
 ## Single-parameter configuration IK
 
