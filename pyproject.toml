@@ -10,14 +10,14 @@ dependencies = ["numpy>=1.23"]
 
 [project.optional-dependencies]
 test = ["pytest", "scipy"]
-visualization = ["viser==1.1.0"]
+visualization = ["viser>=1.0.30,<1.2"]
 
 [project.scripts]
 agile-viser-lab = "diana_viser:main"
 
 [tool.setuptools]
 packages = ["diana7_assets"]
-py-modules = ["diana_7_solver", "diana_viser", "diana_intervals"]
+py-modules = ["diana_7_solver", "diana_viser", "diana_intervals", "_diana_geometry", "_diana_nearest"]
 package-dir = {"" = "src", diana7_assets = "Agile/Diana_7"}
 
 [tool.setuptools.package-data]

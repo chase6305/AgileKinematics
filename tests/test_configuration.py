@@ -116,3 +116,113 @@ def test_interval_uncertainty():
     s.set_position_limits(Q, Q)
     ranges = s.get_feasible_q4_intervals(t, c)
     assert ranges.uncertain == ((Q[3], Q[3]),)
+
+
+@pytest.mark.parametrize("mode", ["default", "soft"])
+@pytest.mark.parametrize("budget", [1, 96, 32768])
+def test_all_branches_match_individual_bounds(mode, budget):
+    solver = Diana7Solver(mode)
+    target = solver.get_fk(Q)
+    results = solver.get_all_feasible_q4_intervals(target, max_cells=budget)
+    assert set(results) == set(product((-1, 1), repeat=3))
+    for key, result in results.items():
+        config = Diana7Configuration(*key, Q[3])
+        assert result == solver.get_feasible_q4_intervals(
+            target, config, max_cells=budget
+        )
+    if budget == 1:
+        assert all(not z.feasible and z.uncertain for z in results.values())
+
+
+def test_all_branches_respect_current_geometry_and_limits():
+    solver = Diana7Solver()
+    target = solver.get_fk(Q)
+    config = solver.get_configuration(Q)
+    key = config.signs
+    before = solver.get_all_feasible_q4_intervals(target)[key]
+    assert any(l <= Q[3] <= r for l, r in before.feasible)
+    assert len(before.feasible) == 2
+    lo, hi = solver.lower_position_limits.copy(), solver.upper_position_limits.copy()
+    hi[1] = -0.1
+    solver.set_position_limits(lo, hi)
+    after = solver.get_all_feasible_q4_intervals(target)
+    assert not after[key].feasible
+    assert any(z.feasible for z in after.values())
+    target[0, 3] += 10
+    empty = solver.get_all_feasible_q4_intervals(target)
+    assert len(empty) == 8
+    assert all(not z.feasible and not z.uncertain for z in empty.values())
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"max_cells": 0}, {"max_cells": True}, {"tolerance": np.nan}]
+)
+def test_bad_interval_options(kwargs):
+    with pytest.raises(ValueError):
+        Diana7Solver().get_all_feasible_q4_intervals(np.eye(4), **kwargs)
+
+
+@pytest.mark.parametrize("locked", [0, 1, 2])
+@pytest.mark.parametrize("free", [4, 6])
+def test_free_axis_with_locked_shoulder(free, locked, monkeypatch):
+    """Holding the free angle at the seed would violate the shoulder lock."""
+    solver = Diana7Solver()
+    q = Q.copy()
+    if free == 4:
+        # A = 0. The free J5 still changes the shoulder rotation.
+        q[3] = np.arccos(0.0528 / np.hypot(0.065, 0.4586)) - np.arctan2(0.4586, 0.065)
+    else:
+        # V = 0 and U = e + x*cos(J6) + y*sin(J6) = 0.
+        q[4] = 0.0
+        a, b = solver._elbow(q[3])
+        x, y, _ = np.array([a - 0.0122, 0, b]) @ solver._origins[5, :3, :3]
+        q[5] = (np.arctan2(y, x) + np.arccos(-0.087 / np.hypot(x, y)) + np.pi) % (
+            2 * np.pi
+        ) - np.pi
+    lo, hi = solver.lower_position_limits.copy(), solver.upper_position_limits.copy()
+    lo[locked] = hi[locked] = q[locked]
+    solver.set_position_limits(lo, hi)
+    target = solver.get_fk(q)
+    config = solver.get_configuration(q)
+    monkeypatch.setattr(solver, "_correct", None)
+    monkeypatch.setattr(np, "linspace", None)
+    ok, row = solver.solve_configuration(target, config, np.zeros(7))
+    assert ok and row[locked] == q[locked]
+    np.testing.assert_allclose(solver.get_fk(row), target, atol=1e-11, rtol=0)
+    mask, rows = solver.solve_configurations(target, [config], np.zeros(7))
+    assert mask[0]
+    np.testing.assert_array_equal(rows[0], row)
+    if free == 4:
+        ok, row = solver.solve_q7(target, q[6], np.zeros(7), analytical=True)
+    else:
+        ok, row = solver.solve_q5(target, q[4], np.zeros(7))
+    assert ok and row[locked] == q[locked]
+    np.testing.assert_allclose(solver.get_fk(row), target, atol=1.1e-8, rtol=0)
+
+
+@pytest.mark.parametrize("q2", [0.0, np.pi, -np.pi])
+def test_locked_shoulder_phase_roundoff(q2):
+    solver = Diana7Solver()
+    q = Q.copy()
+    q[1] = q2
+    lo, hi = solver.lower_position_limits.copy(), solver.upper_position_limits.copy()
+    lo[:3] = hi[:3] = q[:3]
+    solver.set_position_limits(lo, hi)
+    t = solver.get_fk(q)
+    config = solver.get_configuration(q)
+    seed = np.zeros(7)
+    mask, rows = solver.solve_configurations(t, [config], seed)
+    assert mask[0]
+    for ok, row in [
+        solver.solve_configuration(t, config, seed),
+        solver.solve_q4(t, q[3], seed),
+        (mask[0], rows[0]),
+    ]:
+        assert ok
+        np.testing.assert_array_equal(row[:3], q[:3])
+        np.testing.assert_allclose(solver.get_fk(row), t, rtol=0, atol=1e-10)
+    # Expanding the winding candidate set must not admit a genuinely
+    # incompatible locked shoulder at the same J4.
+    q[0] += 0.001
+    ok, _ = solver.solve_q4(solver.get_fk(q), q[3], seed)
+    assert not ok

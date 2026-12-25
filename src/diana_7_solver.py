@@ -6,6 +6,27 @@ from pathlib import Path
 
 import numpy as np
 
+from _diana_geometry import (
+    _harmonic_roots,
+    _quartic_real,
+    _rotation,
+    _shoulder_cuts,
+    _shoulder_pair,
+    _shoulder_phase,
+)
+from _diana_nearest import NearestIK, nearest_ik
+from diana_intervals import (
+    BRANCHES,
+    JointPath,
+    Q4Intervals,
+    Q4Path,
+    Q4Sweep,
+    _validate_start,
+    feasible_intervals,
+    sweep_q4,
+    trace_q4,
+)
+
 TAU = 2 * np.pi
 
 
@@ -17,6 +38,11 @@ class Diana7Configuration:
     root: int
     wrist: int
     redundancy: float
+
+    @property
+    def signs(self) -> tuple[int, int, int]:
+        """Discrete branch key, independent of the J4 parameter."""
+        return self.shoulder, self.root, self.wrist
 
     def __post_init__(self):
         for sign in (self.shoulder, self.root, self.wrist):
@@ -30,17 +56,6 @@ class Diana7Configuration:
             self.redundancy, (int, float, np.integer, np.floating)
         ) or not np.isfinite(self.redundancy):
             raise ValueError("J4 must be a finite angle")
-
-
-def _rotation(axis, angle):
-    """Right-handed rotation about coordinate axis 0, 1 or 2."""
-    r = np.zeros(np.shape(angle) + (3, 3))
-    i, j = (axis + 1) % 3, (axis + 2) % 3
-    r[..., axis, axis] = 1
-    r[..., i, i] = r[..., j, j] = np.cos(angle)
-    r[..., j, i] = np.sin(angle)
-    r[..., i, j] = -r[..., j, i]
-    return r
 
 
 def _origin(joint):
@@ -64,57 +79,20 @@ def _joints(q, batch=False):
     return q
 
 
+_IDENTITY = np.eye(4)
+
+
 def _pose(t):
     t = np.asarray(t, dtype=float)
     if (
         t.shape != (4, 4)
         or not np.isfinite(t).all()
-        or not np.allclose(t[3], [0, 0, 0, 1], atol=1e-10, rtol=0)
-        or not np.allclose(t[:3, :3].T @ t[:3, :3], np.eye(3), atol=1e-8, rtol=0)
+        or abs(t[3] - _IDENTITY[3]).max() > 1e-10
+        or abs(t[:3, :3].T @ t[:3, :3] - _IDENTITY[:3, :3]).max() > 1e-8
         or np.linalg.det(t[:3, :3]) < 0
     ):
         raise ValueError("Expected a finite rigid transform of shape (4,4)")
     return t.copy()
-
-
-def _quartic_real(poly):
-    """Ferrari factorization of rows of quartics in ascending coefficient order.
-
-    Choose t or 1/t to avoid a small leading coefficient. Return the input
-    row and angle for each real root, including roots at t=infinity.
-    """
-    reverse = abs(poly[:, 0]) > abs(poly[:, 4])
-    poly[reverse] = poly[reverse, ::-1]
-    d, c, b, a = (poly[:, :4] / poly[:, 4, None]).T
-    # t = x - a/4, x^4 + p x² + q x + r = 0.
-    shift = a / 4
-    p = b - 6 * shift**2
-    q = c - 2 * shift * (b - 4 * shift**2)
-    r = d - shift * (c - shift * (b - 3 * shift**2))
-    # (x²+u x+v)(x²-u x+w). The largest real y=u² solves
-    # y³+2p y²+(p²-4r)y-q²=0. Use the trigonometric form for three real roots.
-    offset = 2 * p / 3
-    g = -(p * p / 3 + 4 * r) / 3
-    h = (q * q + offset * (p * p / 9 - 4 * r)) / 2
-    disc = h * h + g**3
-    big = np.cbrt(h + np.copysign(np.sqrt(np.maximum(disc, 0)), h))
-    y = big - np.divide(g, big, out=np.zeros_like(g), where=big != 0)
-    three = (disc <= 0) & (g < 0)
-    radius = np.sqrt(-g[three])
-    y[three] = 2 * radius * np.cos(np.arctan2(np.sqrt(-disc[three]), h[three]) / 3)
-    y = np.maximum(y - offset, 0)
-    u = np.sqrt(y)
-    delta = np.divide(q, u, out=np.zeros_like(q), where=u != 0)
-    # When u vanishes the quartic is biquadratic.
-    delta = np.where(u == 0, np.sqrt(np.maximum(p * p - 4 * r, 0)), delta)
-    rad = np.column_stack((-2 * p - y + 2 * delta, -2 * p - y - 2 * delta))
-    i, j = np.where(rad >= -1e-12)
-    center = (2 * j - 1) * u[i] / 2 - shift[i]
-    spread = np.sqrt(np.maximum(0, rad[i, j])) / 2
-    t = np.concatenate((center + spread, center - spread))
-    i = np.tile(i, 2)
-    angle = 2 * np.arctan(t)
-    return i, np.where(reverse[i], np.pi - angle, angle)
 
 
 class Diana7Solver:
@@ -223,12 +201,21 @@ class Diana7Solver:
         q = _joints(qpos, batch=True)
         q = q[..., : min(stop, 7)]
         origins = self._origins[:stop]
-        steps = np.broadcast_to(origins, q.shape + (4, 4)).copy()
-        steps[..., :3, :3] = origins[:, :3, :3] @ _rotation(2, q)
+        if q.ndim == 1:
+            steps = origins.copy()
+            steps[:, :3, :3] = origins[:, :3, :3] @ _rotation(2, q)
+        else:
+            # Store each joint's poses together for the cumulative products.
+            # Rz only changes the first two columns of a link transform.
+            steps = np.broadcast_to(origins[:, None], q.T.shape + (4, 4)).copy()
+            c, s = np.cos(q.T)[..., None], np.sin(q.T)[..., None]
+            x, y = origins[:, None, :3, 0], origins[:, None, :3, 1]
+            steps[..., :3, 0] = c * x + s * y
+            steps[..., :3, 1] = c * y - s * x
         t = self.world_to_base
         frames = []
-        for i in range(min(stop, 7)):
-            t = t @ steps[..., i, :, :]
+        for step in steps:
+            t = t @ step
             if history:
                 frames.append(t)
         if stop == 8:
@@ -264,8 +251,8 @@ class Diana7Solver:
         v = _joints(preferred_velocity)
         return v - np.linalg.pinv(j) @ (j @ v)
 
-    def _branches(self, flange, q7, seed):
-        """Generate geometric candidates for a vector of prescribed J7 angles."""
+    def _q7_polynomial(self, flange, q7):
+        """Coefficients and wrist data for each prescribed J7 angle."""
         p = self._origins[:, :3, 3]
         r = self._origins[:, :3, :3]
         r6 = flange[:3, :3] @ _rotation(2, -q7) @ r[6].T
@@ -273,7 +260,6 @@ class Diana7Solver:
         d = (flange[:3, 3] - p[0]) @ r6 - p[6]
         h = d[:, 2]
         length2 = np.sum(d * d, axis=1)
-        c = p[5, 0]
         # Assuming exact right angles, in Link5 the same vector is
         # (A cos(q5)+c, -A sin(q5), B), where the second component is h.
         # A = a cos(q4) - upper_arm sin(q4) + b, B = -a sin(q4) - upper_arm cos(q4) - forearm.
@@ -291,13 +277,36 @@ class Diana7Solver:
             )
         )
         poly += h[:, None] ** 2 * self._axis_poly - self._offset_poly
-        i, q4 = _quartic_real(poly)
+        return poly, (r6, d, length2)
+
+    def _q7_wrist(self, data, q7, i, q4):
+        r6, d, length2 = data
+        c = self._origins[5, 0, 3]
         x, z = self._elbow(q4)
         xc = (length2[i] - x * x - z * z - c * c) / (2 * c)
-        q5 = np.arctan2(-h[i] * np.sign(x), xc * np.sign(x))
-        return self._finish_branches(r6[i], d[i], q4, q5, q7[i], xc, z, seed)
+        q5 = np.arctan2(-d[i, 2] * np.sign(x), xc * np.sign(x))
+        r5, q6 = self._link5(r6[i], d[i], xc, z)
+        return r5, q4, q5, q6, q7[i]
 
-    def _branches_q5(self, flange, q5, seed):
+    def _branches(self, flange, q7, seed):
+        """Generate geometric candidates for a vector of prescribed J7 angles."""
+        poly, data = self._q7_polynomial(flange, q7)
+        i, q4 = _quartic_real(poly)
+        rows = self._shoulder_branches(*self._q7_wrist(data, q7, i, q4), seed)
+        _, d, _ = data
+        if len(q7) == 1 and abs(d[0, 2]) < 1e-12:
+            # At A=0 the quartic loses the free J5 angle. Solve A=0
+            # directly and retain roots satisfying U=C at this physical J7.
+            p = self._origins[:, :3, 3]
+            for angle in _harmonic_roots(p[4, 0], p[3, 0], p[2, 1]):
+                center = self._wrist_circle(flange, angle)[4]
+                if abs(d[0, 0] + p[6, 0] - center) < 1e-11:
+                    extra = self._branches_q4(flange, angle, seed)
+                    extra[:, 6] = q7[0]
+                    rows = np.vstack((rows, extra))
+        return rows
+
+    def _q5_polynomial(self, flange, q5):
         """Eliminate J7 by preserving the transverse radius in the flange frame."""
         p = self._origins[:, :3, 3]
         x, y, z = flange[:3, :3].T @ (flange[:3, 3] - p[0])
@@ -312,14 +321,105 @@ class Diana7Solver:
         u = (
             np.array([const + fc, fs, const - fc]) - 2 * c * np.cos(q5) * self._arm_poly
         ) / (2 * e)
+        if rho2 < 1.0e-24:
+            # The transverse circle shrinks to a point. U=0 is a first
+            # harmonic in J4, while J7 is free. Avoid a repeated quartic.
+            return None, _harmonic_roots(u[0] + u[2], u[0] - u[2], u[1])
         v = np.sin(q5) * self._arm_poly
-        poly = (
+        return (
             np.convolve(u, u)
             + np.convolve(v, v)
             - rho2 * np.convolve(self._den, self._den)
-        )
+        ), None
+
+    def _branches_q5(self, flange, q5, seed):
+        poly, free = self._q5_polynomial(flange, q5)
+        if free is not None:
+            if not len(free):
+                return np.empty((0, 7))
+            return np.vstack([self._free_q7(flange, angle, q5, seed) for angle in free])
         _, q4 = _quartic_real(poly[None, :])
         return self._recover_q7(flange, q4, np.full_like(q4, q5), seed)
+
+    def _seed_quartics(self, flange, start):
+        """Solve the J7 and J5 quartics in one batch, sharing shoulder recovery."""
+        q7 = start[6:7]
+        poly, data = self._q7_polynomial(flange, q7)
+        _, d, _ = data
+        other, free = self._q5_polynomial(flange, start[4])
+        if free is not None or abs(d[0, 2]) < 1.0e-12:
+            # Either free wrist axis requires a separate singular treatment.
+            return np.vstack(
+                (
+                    self._branches(flange, q7, start),
+                    self._branches_q5(flange, start[4], start),
+                )
+            )
+        i, roots = _quartic_real(np.vstack((poly, other)))
+        fixed7 = i == 0
+        wrist7 = self._q7_wrist(data, q7, i[fixed7], roots[fixed7])
+        q4 = roots[~fixed7]
+        q5 = np.full_like(q4, start[4])
+        r5, q6, q7 = self._wrist_frame(flange, q4, q5, start)
+        wrist5 = (r5, q4, q5, q6, q7)
+        combined = (np.concatenate(pair) for pair in zip(wrist7, wrist5, strict=True))
+        return self._shoulder_branches(*combined, start)
+
+    def _q4_from_q6(self, flange, q6):
+        """Both possible J4 angles at a prescribed J6, modulo one turn."""
+        p = self._origins[:, :3, 3]
+        x, y, z = flange[:3, :3].T @ (flange[:3, 3] - p[0])
+        c, e = p[5, 0], p[6, 0]
+        k = c / e
+        Z = z - p[6, 1]
+        co, si = np.cos(q6), np.sin(q6)
+        # Eliminating X between the two planar rotation equations gives
+        # (1-k cos6) B - sin6 C + sin6 (e-ck) - (cos6-k) Z = 0.
+        # Both B and C are first harmonics in J4.
+        f0, fc, fs = self._factors
+        f = 1 - k * co
+        g = si / (2 * e)
+        offset = (
+            f * p[4, 1]
+            - g * (x * x + y * y + e * e + Z * Z + f0)
+            + si * (e - c * k)
+            - (co - k) * Z
+        )
+        cos4 = f * p[2, 1] - g * fc
+        sin4 = -f * p[3, 0] - g * fs / 2
+        return _harmonic_roots(offset, cos4, sin4)
+
+    def _branches_q6(self, flange, q6, seed):
+        q4 = self._q4_from_q6(flange, q6)
+        if not len(q4):
+            return np.empty((0, 7))
+        p = self._origins[:, :3, 3]
+        x, y, A, B, C, k = self._wrist_circle(flange, q4)
+        c, e = p[5, 0], p[6, 0]
+        Z = flange[:3, 2] @ (flange[:3, 3] - p[0]) - p[6, 1]
+        co, si = np.cos(q6), np.sin(q6)
+        # Solve (co-k) X = e-C-c co+B si and si X = Z-c si-B co
+        # together. The denominator is at least (1-|k|)^2.
+        X = ((co - k) * (e - C - c * co + B * si) + si * (Z - c * si - B * co)) / (
+            (co - k) ** 2 + si**2
+        )
+        free = (abs(A) < 1e-12) | (x * x + y * y < 1e-24)
+        extra = [self._branches_q4(flange, a, seed) for a in q4[free]]
+        ratio = X / np.where(free, 1.0, A)
+        valid = (abs(ratio) <= 1 + 1e-9) & ~free
+        angle = np.arccos(np.clip(ratio[valid], -1, 1))
+        q5 = np.concatenate((angle, -angle))
+        idx = np.flatnonzero(valid)
+        idx = np.concatenate((idx, idx))
+        q4 = q4[idx]
+        q7 = np.arctan2(A[idx] * np.sin(q5), C[idx] - k * X[idx]) - np.arctan2(y, x)
+        r = self._origins[:, :3, :3]
+        r5 = flange[:3, :3] @ _rotation(2, -q7) @ r[6].T @ _rotation(2, -q6) @ r[5].T
+        rows = self._shoulder_branches(r5, q4, q5, np.full_like(q4, q6), q7, seed)
+        if extra:
+            rows = np.vstack([rows, *extra])
+            rows[:, 5] = q6
+        return rows
 
     def _elbow(self, q4):
         p = self._origins[:, :3, 3]
@@ -334,30 +434,40 @@ class Diana7Solver:
         arm, depth = self._elbow(q4)
         e, c = p[6, 0], p[5, 0]
         rho2 = x * x + y * y
-        center = (rho2 + e * e + (z - p[6, 1]) ** 2 - arm**2 - depth**2 - c * c) / (
-            2 * e
-        )
+        # Keep the scalar and vector evaluations identical. Scalar pow
+        # and array squaring can differ by an ulp, amplified at a double root.
+        Z = z - p[6, 1]
+        center = (rho2 + e * e + Z * Z - arm * arm - depth * depth - c * c) / (2 * e)
         return x, y, arm, depth, center, c / e
+
+    def _wrist_quadratic(self, flange, q4):
+        x, y, arm, _, center, ratio = self._wrist_circle(flange, q4)
+        # U=center-ratio*X, V²=A²-X².
+        a = 1 - ratio * ratio
+        b = ratio * center
+        c = x * x + y * y - center * center - arm * arm
+        return x * x + y * y, arm, a, b, c, b * b - a * c
 
     def _branches_q4(self, flange, q4, seed, config=None):
         """With J4 fixed the wrist circle reduces to a quadratic in A cos(J5)."""
-        x, y, arm, _, center, ratio = self._wrist_circle(flange, q4)
-        # U=center-ratio*X, V²=A²-X². Use the stable quadratic formula.
-        a = 1 - ratio**2
-        b = ratio * center
-        c = x * x + y * y - center**2 - arm**2
-        disc = b * b - a * c
+        rho2, arm, a, b, c, disc = self._wrist_quadratic(flange, q4)
         if disc < -1e-14:
             return np.empty((0, 7))
-        if abs(arm) < 1e-12:
-            # X=0. J5 is free in the radial equation. Preserve its seed
-            # magnitude while respecting the requested sign of sin(J5).
+        if rho2 < 1e-24 and abs(arm) >= 1e-12:
+            # rho=0 implies V=0. Use J5=0 or pi exactly to avoid losing
+            # accuracy at the endpoints of acos; J7 is now free.
+            q5 = 0.0 if b * arm >= 0 else np.pi
+            if config is not None and config.root * arm * np.cos(q5) < 0:
+                return np.empty((0, 7))
+            rows = self._free_q7(flange, q4, q5, seed)
+        elif abs(arm) < 1e-12:
+            # X=0 leaves J5 free. A legal seed J5 can still put J1..3
+            # outside their limits. Partition the free turn at every
+            # shoulder-limit crossing before choosing representatives.
             if config is not None and b * config.root < -1e-12:
                 return np.empty((0, 7))
-            angle = seed[4]
-            if config is not None and np.sin(angle) * config.wrist < 0:
-                angle = -angle
-            q5 = np.array([angle])
+            q5 = self._free_q5(flange, q4, seed, config)
+            rows = self._recover_q7(flange, np.full_like(q5, q4), q5, seed)
         else:
             big = -b - np.copysign(np.sqrt(max(disc, 0)), b)
             roots = np.array([big / a, c / big]) if big else np.array([0.0])
@@ -378,12 +488,56 @@ class Diana7Solver:
                 if config is None
                 else config.wrist * angle
             )
-        rows = self._recover_q7(flange, np.full_like(q5, q4), q5, seed)
+            rows = self._recover_q7(flange, np.full_like(q5, q4), q5, seed)
         if config is not None:
             rows = rows[config.shoulder * np.sin(rows[:, 1]) >= -1e-12]
         return rows
 
+    def _free_q5(self, flange, q4, seed, config):
+        # At A=0, J6 and J7 do not depend on J5. The shoulder matrix is
+        # L Rz(-q5) R. Every entry is a constant plus a first harmonic.
+        r5, _, _ = self._wrist_frame(flange, np.array([q4]), np.zeros(1), seed)
+        r = self._origins[:, :3, :3]
+        left = r[0].T @ r5[0]
+        right = r[4].T @ _rotation(2, -q4) @ r[3].T
+        angles = self._free_angles(left, right, 4, seed)
+        if config is not None:
+            angles = angles[config.wrist * np.sin(angles) >= -1e-12]
+        return angles
+
+    def _free_q7(self, flange, q4, q5, seed):
+        # Shoulder-to-flange lies along the flange z axis, so d and J6
+        # are independent of J7. Factor Rz(-q7) out of the shoulder.
+        r = self._origins[:, :3, :3]
+        _, q6, _ = self._wrist_frame(flange, np.array([q4]), np.array([q5]), seed)
+        tail = r[6].T @ _rotation(2, -q6[0]) @ r[5].T
+        right = tail @ _rotation(2, -q5) @ r[4].T @ _rotation(2, -q4) @ r[3].T
+        q7 = self._free_angles(r[0].T @ flange[:3, :3], right, 6, seed)
+        r5 = flange[:3, :3] @ _rotation(2, -q7) @ tail
+        return self._shoulder_branches(
+            r5,
+            np.full_like(q7, q4),
+            np.full_like(q7, q5),
+            np.full_like(q7, q6[0]),
+            q7,
+            seed,
+        )
+
+    def _free_angles(self, left, right, index, seed):
+        cuts = _shoulder_cuts(
+            left, right, self.lower_position_limits, self.upper_position_limits
+        )
+        lo, hi = self.lower_position_limits[index], self.upper_position_limits[index]
+        edges = np.unique(
+            np.remainder([0, np.pi, lo, hi, seed[index], -seed[index], *cuts], TAU)
+        )
+        return np.r_[edges, (edges + np.r_[edges[1:], TAU]) / 2]
+
     def _recover_q7(self, flange, q4, q5, seed):
+        r5, q6, q7 = self._wrist_frame(flange, q4, q5, seed)
+        return self._shoulder_branches(r5, q4, q5, q6, q7, seed)
+
+    def _wrist_frame(self, flange, q4, q5, seed):
         x, y, arm, depth, center, ratio = self._wrist_circle(flange, q4)
         xc = arm * np.cos(q5)
         u = center - ratio * xc
@@ -394,73 +548,89 @@ class Diana7Solver:
         r6 = flange[:3, :3] @ _rotation(2, -q7) @ self._origins[6, :3, :3].T
         p = self._origins[:, :3, 3]
         d = (flange[:3, 3] - p[0]) @ r6 - p[6]
-        return self._finish_branches(r6, d, q4, q5, q7, xc, depth, seed)
+        r5, q6 = self._link5(r6, d, xc, depth)
+        return r5, q6, q7
 
-    def _finish_branches(self, r6, d, q4, q5, q7, xc, z, seed):
+    def _link5(self, r6, d, xc, z):
         r = self._origins[:, :3, :3]
         c = self._origins[5, 0, 3]
         before6 = np.column_stack((xc + c, d[:, 2], z)) @ r[5]
         q6 = np.arctan2(before6[:, 1], before6[:, 0]) - np.arctan2(d[:, 1], d[:, 0])
         r5 = r6 @ _rotation(2, -q6) @ r[5].T
+        return r5, q6
+
+    def _shoulder_branches(self, r5, q4, q5, q6, q7, seed, *, shoulder=None):
+        r = self._origins[:, :3, :3]
         r3 = r5 @ _rotation(2, -q5) @ r[4].T @ _rotation(2, -q4) @ r[3].T
         # Shoulder rotation is Rz(q1) Ry(-q2) Rz(q3).
         s = r[0].T @ r3
         q1 = np.arctan2(-s[:, 1, 2], -s[:, 0, 2])
         q2 = np.arctan2(np.hypot(s[:, 0, 2], s[:, 1, 2]), s[:, 2, 2])
         # Extract the well-conditioned sum near q2=0, difference near pi.
-        sign = np.where(s[:, 2, 2] >= 0, 1.0, -1.0)
-        coupled = np.arctan2(
-            s[:, 1, 0] - sign * s[:, 0, 1], s[:, 0, 0] + sign * s[:, 1, 1]
-        )
-        # For negative sign the first column is reversed.
-        coupled = np.where(sign > 0, coupled, coupled + np.pi)
+        coupled, sign = _shoulder_phase(s)
         q3 = sign * (coupled - q1)
         first = np.column_stack((q1, q2, q3, q4, q5, q6, q7))
         second = first.copy()
         second[:, [0, 2]] += np.pi
         second[:, 1] *= -1
         candidates = np.vstack((first, second))
-        # At q2=0 only q1+q3 is observable. Keep the original branches
-        # as well for near-singular targets with tight tolerances.
-        singular = q2 < 1e-8
-        if np.any(singular):
-            extra = self._split_shoulder(first[singular], coupled[singular], seed)
-            candidates = np.vstack((candidates, extra))
+        # At either pole only J1 +/- J3 is observable. Preserve both
+        # original rows too, for near-singular targets with tight tolerances.
+        singular = np.abs(np.sin(q2)) < 1e-8
+        if not singular.any():
+            if shoulder is None:
+                return candidates
+            index = np.arange(len(q2))
+            return index, candidates[index + (shoulder < 0) * len(index)]
+        phase, pole = coupled[singular], sign[singular]
+        q1, q3, feasible = _shoulder_pair(
+            self.lower_position_limits,
+            self.upper_position_limits,
+            self.ik_nearst_weight,
+            seed,
+            phase,
+            pole,
+            np.zeros_like(phase),
+            turn_tol=min(self._rot_eps, 1e-8),
+        )
+        extra = np.repeat(first[singular][feasible], 2, axis=0)
+        extra[:, 0] = q1[feasible].ravel()
+        extra[:, 1] = np.repeat(np.where(pole[feasible] > 0, 0.0, np.pi), 2)
+        extra[:, 2] = q3[feasible].ravel()
+        candidates = np.vstack((candidates, extra))
+        if shoulder is not None:
+            # At a pole both shoulder signs may be legal and the weighted
+            # split adds two winding choices. Retain the input row for each.
+            index = np.arange(len(q2))
+            owners = np.concatenate(
+                (index, index, np.repeat(index[singular][feasible], 2))
+            )
+            keep = shoulder[owners] * np.sin(candidates[:, 1]) >= -1e-12
+            return owners[keep], candidates[keep]
         return candidates
 
-    def _split_shoulder(self, rows, total, seed):
+    def _lift_angles(self, q, seed):
         lo, hi = self.lower_position_limits, self.upper_position_limits
-        start = np.ceil((lo[0] + lo[2] - total) / TAU)
-        end = np.floor((hi[0] + hi[2] - total) / TAU)
-        # The constrained cost is convex in the sum. Test the adjacent
-        # multiples of 2pi around the independently clipped optimum.
-        center = (np.clip(seed, lo, hi)[[0, 2]].sum() - total) / TAU
-        turns = np.clip(
-            np.floor(center)[:, None] + [0, 1], start[:, None], end[:, None]
+        # Respect exact periodic representatives first. Extending the bounds
+        # here could select a closer but invalid turn on multi-turn joints.
+        first = np.ceil((lo - q) / TAU)
+        last = np.floor((hi - q) / TAU)
+        nearest = np.rint((seed - q) / TAU)
+        # If no turn fits, keep the one closest to the interval solely for
+        # the subsequent roundoff check, FK verification or IK correction.
+        k = np.where(
+            first <= last,
+            np.clip(nearest, first, last),
+            np.rint(((lo + hi) * 0.5 - q) / TAU),
         )
-        sums = (total[:, None] + TAU * turns).ravel()
-        result = np.repeat(rows, 2, axis=0)
-        w1, w3 = self.ik_nearst_weight[[0, 2]] ** 2
-        share = w3 / (w1 + w3) if w1 + w3 else 0.5
-        ideal = seed[0] + share * (sums - seed[0] - seed[2])
-        result[:, 0] = np.clip(
-            ideal, np.maximum(lo[0], sums - hi[2]), np.minimum(hi[0], sums - lo[2])
-        )
-        result[:, 1] = 0.0
-        result[:, 2] = sums - result[:, 0]
-        return result
+        return q + TAU * k
 
-    def _map_limits(self, q, seed):
+    def _map_limits(self, q, seed, *, return_mask=False):
         lo, hi = self.lower_position_limits, self.upper_position_limits
-        # Allow slight roundoff at a bound. Clipped candidates still require FK verification.
-        k = np.clip(
-            np.rint((seed - q) / TAU),
-            np.ceil((lo - q - 1e-4) / TAU),
-            np.floor((hi - q + 1e-4) / TAU),
-        )
-        mapped = q + TAU * k
+        mapped = self._lift_angles(q, seed)
         valid = np.all((mapped >= lo - 1e-4) & (mapped <= hi + 1e-4), axis=1)
-        return np.clip(mapped[valid], lo, hi)
+        clipped = np.clip(mapped[valid], lo, hi)
+        return (clipped, valid) if return_mask else clipped
 
     def _correct(self, q, target, fixed, iterations):
         """Damped differential IK using the actual URDF including rounded RPY."""
@@ -541,7 +711,9 @@ class Diana7Solver:
         Boundaries occur at quadratic tangency or X=+/-A. Classify one
         interior point per algebraic cell and keep isolated boundary points.
         """
-        flange = self._flange(_pose(target_pose))
+        return self._geometric_intervals(self._flange(_pose(target_pose)))
+
+    def _geometric_intervals(self, flange):
         p = self._origins[:, :3, 3]
         x, y, z = flange[:3, :3].T @ (flange[:3, 3] - p[0])
         if np.linalg.norm([x, y, z]) > self._reach + 1e-12:
@@ -609,19 +781,101 @@ class Diana7Solver:
 
     def get_feasible_q4_intervals(
         self, target_pose, configuration, *, tolerance=1e-6, max_cells=32768
-    ):
+    ) -> Q4Intervals:
         """Bound J4 feasibility under all seven limits on the specified branch.
 
         Only the signs are used. tolerance controls the minimum subdivision
         size in radians. Uncertain cells are retained when the budget runs out.
         """
-        from diana_intervals import feasible_intervals
-
         if not isinstance(configuration, Diana7Configuration):
             raise TypeError("Expected Diana7Configuration")
         return feasible_intervals(
-            self, _pose(target_pose), configuration, tolerance, max_cells
+            self, _pose(target_pose), (configuration.signs,), tolerance, max_cells
+        )[configuration.signs]
+
+    def get_all_feasible_q4_intervals(
+        self, target_pose, *, tolerance=1e-6, max_cells=32768
+    ) -> dict[tuple[int, int, int], Q4Intervals]:
+        """All eight branches keyed by (shoulder, root, wrist). max_cells is per branch."""
+        return feasible_intervals(
+            self, _pose(target_pose), BRANCHES, tolerance, max_cells
         )
+
+    @staticmethod
+    def _check_mode(search_mode):
+        if search_mode not in (
+            "continuous",
+            "global",
+            "analytical",
+            "closed_form",
+            "interval",
+            "nearest",
+        ):
+            raise ValueError("Unknown search_mode")
+
+    def trace_tcp(
+        self,
+        qpos,
+        targets,
+        *,
+        search_mode="continuous",
+        close_loop=False,
+        max_joint_step=0.1,
+    ) -> JointPath:
+        """Follow N world TCP poses in order. The returned path starts with qpos.
+
+        For a closed loop the final target must match FK(qpos). Bias the seed
+        toward qpos over the remaining samples and require the exact initial
+        joint vector at the end. On IK or step failure keep the verified prefix.
+        Only the supplied samples are checked, without interpolation.
+        """
+        start = _joints(qpos)
+        _validate_start(self, start, max_joint_step)
+        self._check_mode(search_mode)
+        poses = np.asarray(targets, dtype=float)
+        if poses.ndim != 3 or poses.shape[1:] != (4, 4) or len(poses) == 0:
+            raise ValueError("Expected nonempty TCP targets of shape (N, 4, 4)")
+        if close_loop and not self._matches(start, _pose(poses[-1])):
+            raise ValueError("Closing target must match the initial TCP pose")
+        path = np.empty((len(poses) + 1, 7))
+        path[0] = start
+        for i, target in enumerate(poses):
+            previous = path[i]
+            remaining = len(poses) - i
+            if close_loop and remaining == 1:
+                row = start
+            else:
+                seed = previous
+                if close_loop:
+                    seed = previous + (start - previous) / remaining
+                ok, row = self.get_ik(target, seed, search_mode=search_mode)
+                if not ok:
+                    return JointPath(path[: i + 1].copy(), "ik")
+            if np.max(abs(row - previous)) > max_joint_step:
+                return JointPath(path[: i + 1].copy(), "step")
+            path[i + 1] = row
+        return JointPath(path, "reached")
+
+    def trace_q4(
+        self, qpos, q4_goal, *, max_joint_step=0.03, max_points=4096, tolerance=1e-6
+    ) -> Q4Path:
+        """Trace one fixed-TCP branch to the goal or the first feasibility boundary.
+
+        The maximum per-joint change between returned samples is in radians.
+        Inspect result.reached and result.reason before using a partial path.
+        """
+        return trace_q4(
+            self, _joints(qpos), q4_goal, max_joint_step, max_points, tolerance
+        )
+
+    def get_q4_sweep(
+        self, qpos, *, max_joint_step=0.03, max_points=4096, tolerance=1e-6
+    ) -> Q4Sweep:
+        """Map all eight branches and trace the current component both ways.
+
+        max_points applies independently to each direction including the seed.
+        """
+        return sweep_q4(self, _joints(qpos), max_joint_step, max_points, tolerance)
 
     def get_configuration(self, qpos):
         """Extract the J4 parameter and three discrete signs. Ties map to +1."""
@@ -650,12 +904,88 @@ class Diana7Solver:
         lo, hi = self.lower_position_limits, self.upper_position_limits
         if not lo[3] <= q4 <= hi[3]:
             return False, None
-        rows = self._branches_q4(
-            self._flange(target), q4, np.clip(seed, lo, hi), configuration
-        )
+        # Preserve the true seed for the constrained shoulder split. Clipping
+        # J1 or J3 first would change the weighted optimum at a pole.
+        rows = self._branches_q4(self._flange(target), q4, seed, configuration)
         seed = seed.copy()
         seed[3] = q4
         return self._select(rows, target, seed)
+
+    def solve_configurations(self, target_pose, configurations, joint_seed):
+        """Solve prescribed branches at one TCP. Invalid rows are zero, in input order.
+
+        Returns a Boolean mask of length N and an (N, 7) joint array. Check
+        the mask before using any row. Singular rows retain scalar seed handling.
+        """
+        target, seed = _pose(target_pose), _joints(joint_seed)
+        configs = tuple(configurations)
+        if not all(isinstance(c, Diana7Configuration) for c in configs):
+            raise TypeError("Expected a sequence of Diana7Configuration objects")
+        angles = np.array([c.redundancy for c in configs], dtype=float)
+        signs = np.array([c.signs for c in configs], dtype=int).reshape(-1, 3)
+        return self._solve_config_batch(
+            target, self._flange(target), seed, angles, signs
+        )
+
+    def _configuration_rows(self, flange, seed, angles, signs):
+        """Return geometric rows and their indices, setting aside singular cases."""
+        lo, hi = self.lower_position_limits, self.upper_position_limits
+        index = np.flatnonzero((lo[3] <= angles) & (angles <= hi[3]))
+        if not len(index):
+            return index, np.empty((0, 7)), index
+        q4 = angles[index]
+        rho2, arm, a, b, c, disc = self._wrist_quadratic(flange, q4)
+        big = -b - np.copysign(np.sqrt(np.maximum(disc, 0)), b)
+        # Use the complementary root via the product of roots near cancellation.
+        small = np.divide(c, big, out=np.zeros_like(c), where=big != 0)
+        root = np.where(
+            signs[index, 1] > 0, np.maximum(big / a, small), np.minimum(big / a, small)
+        )
+        root = np.where(disc <= 0, -b / a, root)
+        free = (abs(arm) < 1e-12) | (rho2 < 1e-24)
+        fallback = index[free]
+        cos5 = root / np.where(free, 1.0, arm)
+        real = (disc >= -1e-14) & ~free & (abs(cos5) <= 1 + 1e-9)
+        index = index[real]
+        q5 = signs[index, 2] * np.arccos(np.clip(cos5[real], -1, 1))
+        if not len(index):
+            return index, np.empty((0, 7)), fallback
+        q4 = angles[index]
+        r5, q6, q7 = self._wrist_frame(flange, q4, q5, seed)
+        owners, rows = self._shoulder_branches(
+            r5, q4, q5, q6, q7, seed, shoulder=signs[index, 0]
+        )
+        return index[owners], rows, fallback
+
+    def _solve_config_batch(self, target, flange, seed, angles, signs):
+        index, rows, fallback = self._configuration_rows(flange, seed, angles, signs)
+        result = np.zeros((len(angles), 7))
+        ok = np.zeros(len(angles), dtype=bool)
+        mapped, valid = self._map_limits(rows, seed, return_mask=True)
+        index = index[valid]
+        if len(index):
+            # A prescribed physical angle is not free to change turns.
+            mapped[:, 3] = angles[index]
+            hit = self._matches(mapped, target)
+            index, mapped = index[hit], mapped[hit]
+            if np.any(index[1:] <= index[:-1]):
+                # Multiple valid solutions per prescribed configuration.
+                # Match scalar tie breaking and exclude fixed J4 from cost.
+                delta = mapped - seed
+                delta[:, 3] = 0
+                cost = np.linalg.norm(delta * self.ik_nearst_weight, axis=1)
+                order = np.argsort(cost, kind="stable")
+                index, first = np.unique(index[order], return_index=True)
+                mapped = mapped[order[first]]
+            ok[index] = True
+            result[index] = mapped
+        for i in fallback:
+            config = Diana7Configuration(*signs[i], angles[i])
+            success, q = self.solve_configuration(target, config, seed)
+            if success:
+                ok[i] = True
+                result[i] = q
+        return ok, result
 
     def solve_q4(self, target_pose, q4, joint_seed):
         """Solve at fixed J4 using only a quadratic and angle recovery."""
@@ -664,6 +994,10 @@ class Diana7Solver:
     def solve_q5(self, target_pose, q5, joint_seed):
         """Solve at fixed J5 using a quartic, without iteration or sampling."""
         return self._fixed_arm(target_pose, joint_seed, 4, q5, self._branches_q5)
+
+    def solve_q6(self, target_pose, q6, joint_seed):
+        """Solve at fixed J6 with a first-harmonic equation in J4."""
+        return self._fixed_arm(target_pose, joint_seed, 5, q6, self._branches_q6)
 
     def _fixed_arm(self, target_pose, joint_seed, index, angle, branches):
         target, seed = _pose(target_pose), _joints(joint_seed).copy()
@@ -676,6 +1010,7 @@ class Diana7Solver:
         start = np.clip(seed, lo, hi)
         if self._matches(start, target):
             return True, start
+        start[:3] = seed[:3]
         return self._select(branches(self._flange(target), angle, start), target, seed)
 
     def solve_q7(self, target_pose, q7, joint_seed, *, analytical=False):
@@ -699,6 +1034,96 @@ class Diana7Solver:
             return ok, q
         return self._nearest(self._correct(start, target, True, 30), seed)
 
+    def _interval_ik(self, target, flange, seed):
+        """Compare representatives of every retained branch, including contacts."""
+        # Tighten only when a custom joint window or the pose tolerance
+        # calls for it. The subdivision budget always remains bounded.
+        lo, hi = self.lower_position_limits, self.upper_position_limits
+        widths = hi - lo
+        index = int(np.argmin(widths))
+        narrowest = widths[index]
+        # Near a fold in the J4 parameterization a narrow wrist
+        # window can project to less than a floating-point spacing in J4.
+        # Solve that window at its midpoint directly when it is very narrow.
+        if narrowest <= 1e-5 and index in (3, 4, 5, 6):
+            value = (lo[index] + hi[index]) / 2
+            if index == 6:
+                ok, q = self.solve_q7(target, value, seed, analytical=True)
+            else:
+                solve = (self.solve_q4, self.solve_q5, self.solve_q6)[index - 3]
+                ok, q = solve(target, value, seed)
+            if ok:
+                return ok, q
+        tolerance = max(
+            1e-12, min(narrowest * 1e-3, self._pos_eps, self._rot_eps, 1e-8)
+        )
+        zones = feasible_intervals(self, target, BRANCHES, tolerance, 32768)
+        angles = []
+        signs = []
+        for branch, region in zones.items():
+            # Uncertain cells are candidates only. Verify against FK and
+            # all limits exactly as for a regular configuration.
+            points = set()
+            for left, right in region.feasible + region.uncertain:
+                points.update((left, right, (left + right) / 2))
+                if left < seed[3] < right:
+                    points.add(seed[3])
+            angles.extend(sorted(points))
+            signs.extend([branch] * len(points))
+        if not angles:
+            return False, None
+        angles, signs = np.asarray(angles), np.asarray(signs)
+        ok, rows = self._solve_config_batch(target, flange, seed, angles, signs)
+        if ok.any():
+            return self._nearest(rows[ok], seed)
+        # Near a fold the spacing between representable J4 values can
+        # exceed the entire feasible window. Use the local tangent once.
+        _, raw, _ = self._configuration_rows(flange, seed, angles, signs)
+        return self._project_limits(raw, target, seed)
+
+    def _project_limits(self, rows, target, seed):
+        """Project near misses to the most violated limit along the IK tangent."""
+        lo, hi = self.lower_position_limits, self.upper_position_limits
+        q = self._lift_angles(rows, seed)
+        delta = np.clip(q, lo, hi) - q
+        magnitude = np.max(abs(delta), axis=1)
+        near = (magnitude > 0) & (magnitude < 0.05)
+        if not near.any():
+            return False, None
+        q, delta = q[near], delta[near]
+        # To first order J v = 0 preserves the TCP. The largest violation
+        # gives one scalar equation v[j] * step = delta[j]. Only FK and
+        # the actual joint bounds decide whether to accept the result.
+        v = np.linalg.svd(self.get_jacobian(q))[2][:, -1]
+        i, j = np.arange(len(q)), np.argmax(abs(delta), axis=1)
+        valid = abs(v[i, j]) > 1.0e-12
+        step = delta[i[valid], j[valid]] / v[i[valid], j[valid]]
+        trial = np.clip(q[valid] + v[valid] * step[:, None], lo, hi)
+        return self._nearest(trial[self._matches(trial, target)], seed)
+
+    def get_nearest_ik(
+        self,
+        target_pose,
+        joint_seed,
+        *,
+        cost_tolerance=1.0e-4,
+        max_cells=32768,
+        angle_tolerance=1.0e-14,
+    ) -> NearestIK:
+        """Minimize weighted distance to a seed over the eight J4 branches.
+
+        max_cells limits the refinement after finding an initial candidate. The
+        gap is a double-precision estimate, without directed rounding.
+        """
+        return nearest_ik(
+            self,
+            _pose(target_pose),
+            _joints(joint_seed),
+            cost_tolerance,
+            max_cells,
+            angle_tolerance,
+        )
+
     def get_ik(
         self, target_pose, joint_seed, num_samples=None, search_mode="continuous"
     ):
@@ -706,8 +1131,10 @@ class Diana7Solver:
         target, seed = _pose(target_pose), _joints(joint_seed)
         n = self._samples if num_samples is None else num_samples
         self._check_count(n)
-        if search_mode not in ("continuous", "global", "analytical", "closed_form"):
-            raise ValueError("Unknown search_mode")
+        self._check_mode(search_mode)
+        if search_mode == "nearest":
+            result = self.get_nearest_ik(target, seed)
+            return result.joints is not None, result.joints
         lo, hi = self.lower_position_limits, self.upper_position_limits
         start = np.clip(seed[None], lo, hi)
         flange = self._flange(target)
@@ -722,16 +1149,27 @@ class Diana7Solver:
                 return True, local[0].copy()
         elif self._matches(start[0], target):
             return True, start[0].copy()
-        if search_mode == "closed_form":
-            # Compare the three exact parameterizations through the clipped seed.
+        if search_mode in ("closed_form", "interval"):
+            # Clip only the fixed parameters, preserving the true shoulder costs.
+            start[0, :3] = seed[:3]
             candidates = np.vstack(
                 (
-                    self._branches(flange, start[:, 6], seed),
-                    self._branches_q5(flange, start[0, 4], start[0]),
+                    self._seed_quartics(flange, start[0]),
+                    self._branches_q6(flange, start[0, 5], start[0]),
                     self._branches_q4(flange, start[0, 3], start[0]),
                 )
             )
-            return self._select(candidates, target, seed)
+            fixed_ok, fixed = self._select(candidates, target, seed)
+            if search_mode == "closed_form":
+                return fixed_ok, fixed
+            # Include seed wrist angles in interval search to avoid large
+            # changes in J5..7 where the J4 parameterization folds.
+            ok, varied = self._interval_ik(target, flange, seed)
+            if not ok:
+                return fixed_ok, fixed
+            if not fixed_ok:
+                return True, varied
+            return self._nearest(np.stack((fixed, varied)), seed)
         analytical = search_mode == "analytical"
         grid = np.linspace(lo[6], hi[6], n)
         samples = np.append(grid, start[0, 6])

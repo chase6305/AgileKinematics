@@ -219,7 +219,7 @@ def test_no_grid_ik(monkeypatch, mode):
     qs[:8, 4] = 0
     qs[8:16, 1] = 0
     for q, t in zip(qs, s.get_fk(qs), strict=True):
-        for j, solve in [(3, s.solve_q4), (4, s.solve_q5)]:
+        for j, solve in [(3, s.solve_q4), (4, s.solve_q5), (5, s.solve_q6)]:
             ok, x = solve(t, q[j], np.zeros(7))
             assert ok and x[j] == q[j]
             assert np.all(
@@ -232,7 +232,7 @@ def test_no_grid_ik(monkeypatch, mode):
 
 
 def test_fixed_arm_rejections(solver):
-    for j, solve in [(3, solver.solve_q4), (4, solver.solve_q5)]:
+    for j, solve in [(3, solver.solve_q4), (4, solver.solve_q5), (5, solver.solve_q6)]:
         with pytest.raises(ValueError):
             solve(np.eye(4), np.nan, Q)
         assert solve(solver.get_fk(Q), solver.upper_position_limits[j] + 0.1, Q) == (
@@ -250,3 +250,71 @@ def test_closed_form_is_limited_to_seed_branches():
     ok, q = s.get_ik(target, seed, search_mode="analytical")
     assert ok
     np.testing.assert_allclose(s.get_fk(q), target, atol=1e-8)
+
+
+@pytest.mark.parametrize("index", [4, 5, 6])
+@pytest.mark.parametrize("side", [-1, 1])
+def test_periodic_mapping_prefers_in_bounds_turn(index, side):
+    s = Diana7Solver("soft")
+    q = Q.copy()
+    hi = s.upper_position_limits[index]
+    q[index] = side * (hi + 4e-5 - 2 * np.pi)
+    seed = q.copy()
+    seed[index] = side * hi
+    t = s.get_fk(q)
+    ok, x = s.solve_configuration(t, s.get_configuration(q), seed)
+    assert ok
+    np.testing.assert_allclose(x, q, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(s.get_fk(x), t, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("q6", [0.0, np.arccos(-0.0122 / 0.087), np.pi, -4.8])
+def test_j6_degenerate_coefficients_and_turns(q6):
+    solver = Diana7Solver("soft")
+    q = Q.copy()
+    q[5] = q6
+    target = reference_fk(solver.urdf_path, q)[-1]
+    ok, x = solver.solve_q6(target, q6, np.zeros(7))
+    assert ok and x[5] == q6
+    np.testing.assert_allclose(solver.get_fk(x), target, atol=1e-10, rtol=0)
+
+
+def test_j6_two_elbows():
+    """The two solutions animated in docs/j6.gif have the same TCP and J6."""
+    solver = Diana7Solver("soft")
+    target = solver.get_fk([0.3, -0.3, 0.2, 1.8, -0.4, 1.0, -0.2])
+    seeds = np.array(
+        [
+            [1.13, 1.2, 0.26, -1.31, 0.2, -0.8, -1.35],
+            [0.41, 1.5, 2.95, 1.77, -2.77, -0.8, -0.54],
+        ]
+    )
+    for angle in np.linspace(-0.8, -0.4, 17):
+        for j, seed in enumerate(seeds):
+            ok, x = solver.solve_q6(target, angle, seed)
+            assert ok and x[5] == angle
+            assert np.max(abs(x - seed)) < 0.3
+            seeds[j] = x
+        assert seeds[0, 3] < 0 < seeds[1, 3]
+        np.testing.assert_allclose(solver.get_fk(seeds) - target, 0, atol=1e-10)
+
+
+def test_combined_quartics_preserve_candidates(solver):
+    rng = np.random.default_rng(12345)
+    for q in rng.uniform(
+        solver.lower_position_limits, solver.upper_position_limits, (16, 7)
+    ):
+        flange = solver._flange(solver.get_fk(q))
+        for seed in (q, np.zeros(7)):
+            separate = np.vstack(
+                (
+                    solver._branches(flange, seed[6:], seed),
+                    solver._branches_q5(flange, seed[4], seed),
+                )
+            )
+            batch = solver._seed_quartics(flange, seed)
+            assert batch.shape == separate.shape
+            if len(batch):
+                errors = np.max(abs(batch[:, None] - separate), axis=-1)
+                assert np.max(np.min(errors, axis=1)) < 1.0e-11
+                assert np.max(np.min(errors, axis=0)) < 1.0e-11

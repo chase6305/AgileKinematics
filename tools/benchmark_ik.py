@@ -17,12 +17,14 @@ def benchmark(count=300):
     for mode, solve in [
         ("fixed J4", lambda t, q: s.solve_q4(t, q[3], seed)),
         ("fixed J5", lambda t, q: s.solve_q5(t, q[4], seed)),
+        ("fixed J6", lambda t, q: s.solve_q6(t, q[5], seed)),
         ("closed seed zero", lambda t, q: s.get_ik(t, seed, search_mode="closed_form")),
         ("closed near", lambda t, q: s.get_ik(t, q + 0.001, search_mode="closed_form")),
         ("fixed J7", lambda t, q: s.solve_q7(t, q[6], seed)),
         ("global", lambda t, q: s.get_ik(t, seed, search_mode="global")),
         ("fixed closed", lambda t, q: s.solve_q7(t, q[6], seed, analytical=True)),
         ("sampled closed", lambda t, q: s.get_ik(t, seed, search_mode="analytical")),
+        ("interval", lambda t, q: s.get_ik(t, seed, search_mode="interval")),
         ("near", lambda t, q: s.get_ik(t, q + 0.001)),
     ]:
         times = []
